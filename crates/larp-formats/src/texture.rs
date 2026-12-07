@@ -558,6 +558,14 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
 
+    /// The tiled block's byte contributions from its horizontal and vertical coordinates.
+    pub fn pattern_tables_2d(&self) -> Option<[&[u32]; 2]> {
+        if self.desc.dimension != Dimension::Tex2d || self.thick || self.pattern[0].is_empty() {
+            return None;
+        }
+        Some([&self.pattern[0], &self.pattern[1]])
+    }
+
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {

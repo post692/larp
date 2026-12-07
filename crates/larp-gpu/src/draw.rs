@@ -1996,22 +1996,34 @@ struct Sent {
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
+    #[inline]
     fn begin(&mut self, compute: bool) {
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
 
+    #[inline]
     fn forget(&mut self, compute: bool, param: u32) {
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
         }
     }
 
+    #[inline(always)]
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
         let had = &mut self.had[usize::from(compute)];
-        if had.len() <= param as usize {
-            had.resize_with(param as usize + 1, Had::default);
+        let i = param as usize;
+
+        if i >= had.len() {
+            Self::grow(had, i);
         }
-        &mut had[param as usize]
+
+        &mut had[i]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(had: &mut Vec<Had>, index: usize) {
+        had.resize_with(index + 1, Had::default);
     }
 
     /// Sets the view at address `value`, or the table at handle `value`, at
@@ -2424,6 +2436,7 @@ impl State {
         }
     }
 
+    #[inline(always)]
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -2458,6 +2471,7 @@ impl State {
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
+    #[inline]
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
     }
@@ -2832,13 +2846,32 @@ impl State {
     }
 
     /// The bound heap holding `handle`.
+    #[inline]
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| h.index(handle).is_some())
+        self.heap_slot_of(handle).map(|(heap, _)| heap)
     }
+
+    #[inline]
+    fn heap_slot_of(
+        &self,
+        handle: u64,
+    ) -> Option<(&'static crate::descriptor::Heap, u32)> {
+        for &h in &self.heaps {
+            if h == 0 {
+                continue;
+            }
+
+            let heap = crate::descriptor::heap(h as This);
+
+            if let Some(index) = heap.index(handle) {
+                return Some((heap, index));
+            }
+        }
+
+        None
+    }
+
+
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
@@ -4883,6 +4916,7 @@ impl State {
         }
     }
 
+    #[inline(always)]
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
         if compute {
             &self.compute
@@ -4899,10 +4933,11 @@ impl State {
             return;
         };
         let handle = table + u64::from(u.table_offset_dwords) * 4;
-        let Some(heap) = self.heap_of(handle) else {
+        let Some((heap, index)) = self.heap_slot_of(handle) else {
             return;
         };
-        let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
+
+        let Some(host) = heap.host() else {
             return;
         };
         #[cfg(feature = "diagnostics")]

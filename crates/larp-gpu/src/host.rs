@@ -7591,12 +7591,15 @@ impl Host {
     /// each on its old texture until the new one's copies run before every
     /// list that can read it).
     fn mips_send(&self, number: u64) {
-        use crate::mips::Op;
+        use crate::mips::{Op, UploadSource};
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        let mut ops = crate::mips::take();
         if ops.is_empty() {
+            if crate::gpudetile::enabled() {
+                crate::gpudetile::submitted(0, 0);
+            }
             return;
         }
         let _zone = larp_tracy::zone!("mips: the handles' copies");
@@ -7629,6 +7632,7 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
+        let mut detiles = (0, 0);
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints and
         // subresources inside them.
@@ -7637,13 +7641,23 @@ impl Host {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies } => {
-                            buffers.push(buffer.clone());
+                        Op::Upload { into, source, copies } => {
+                            if let UploadSource::Cpu(buffer) = source {
+                                buffers.push(buffer.clone());
+                            }
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
                             }
+                            let buffer = match source {
+                                UploadSource::Cpu(buffer) => buffer,
+                                UploadSource::Gpu(job) => {
+                                    detiles.0 += 1;
+                                    detiles.1 += job.bytes();
+                                    job.record(&list)
+                                }
+                            };
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
                                     pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -7656,6 +7670,9 @@ impl Host {
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                                 };
                                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                            }
+                            if matches!(source, UploadSource::Gpu(_)) {
+                                crate::gpudetile::Job::restore(buffer, &list);
                             }
                         }
                         Op::Copy { from, into, subresources } => {
@@ -7726,7 +7743,14 @@ impl Host {
             retire(buffer);
         }
         drop(seen);
-        drop(ops);
+        for op in ops.drain(..) {
+            if let Op::Upload { source: UploadSource::Gpu(job), .. } = op {
+                retire(job);
+            }
+        }
+        if crate::gpudetile::enabled() {
+            crate::gpudetile::submitted(detiles.0, detiles.1);
+        }
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);

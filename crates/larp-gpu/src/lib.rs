@@ -121,6 +121,7 @@ mod pickwatch;
 mod texlevels;
 mod tdr;
 mod texture;
+mod gpudetile;
 mod titleviews;
 pub mod planes;
 mod stall;

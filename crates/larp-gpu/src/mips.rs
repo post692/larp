@@ -521,7 +521,7 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, source: UploadSource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -529,6 +529,11 @@ pub(crate) enum Op {
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
     Shows { handle: u64, hosted: Arc<Hosted> },
+}
+
+pub(crate) enum UploadSource {
+    Cpu(ID3D12Resource),
+    Gpu(crate::gpudetile::Job),
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
@@ -1333,11 +1338,40 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    let gpu_enabled = crate::gpudetile::enabled();
+    let mut fallback = None;
+    // Loaded handles expose their upload bytes to level_image before the drain.
+    // Keep those and streamed CPU-readable or hashed textures in CPU staging.
+    if gpu_enabled {
+        use crate::gpudetile::{Fallback, Job};
+        fallback = Some(Fallback::Ineligible);
+        if count != LOADED_BYTES && !cpu && !hashes && whole && image.is_none()
+            && new == (0, layout.desc.mips) && !d.misplaced
+            && shape.levels() == (0, 0)
+        {
+            match Job::new(layout, bytes, parts.iter().map(|&(mip, slice, _, f, rows, row_bytes)| {
+                (mip, slice, f, rows, row_bytes)
+            })) {
+                Ok(job) => {
+                    d.done.extend(parts.iter().map(|p| (p.0, p.1)));
+                    add(count, job.bytes());
+                    d.upload = Some(Op::Upload {
+                        into: hosted.clone(),
+                        source: UploadSource::Gpu(job),
+                        copies: parts.iter().map(|p| (p.2, p.3)).collect(),
+                    });
+                    return d;
+                }
+                Err(reason) => fallback = Some(reason),
+            }
+        }
+    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    let mut cpu_bytes = 0;
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
@@ -1369,6 +1403,7 @@ fn detile(
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            cpu_bytes += row_bytes * u64::from(rows) * u64::from(f.Footprint.Depth);
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1385,7 +1420,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        if gpu_enabled {
+            crate::gpudetile::cpu(cpu_bytes, fallback);
+        }
+        d.upload = Some(Op::Upload { into: hosted.clone(), source: UploadSource::Cpu(buffer), copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1969,7 +2007,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                     )
                 });
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+            if let Some(Op::Upload { source: UploadSource::Cpu(buffer), copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
